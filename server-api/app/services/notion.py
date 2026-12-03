@@ -1,7 +1,7 @@
 #--Notion Service--#
 import requests
 from app.core.config import Config
-from app.tools.encoding import Encoder, StatusNum
+from app.tools.encoding import Encoder, StatusNum, CategoryNum
 from app.tools.str_tools import normalize_text
 from enum import Enum, auto
 from app.models.tasks import ResumeTasks
@@ -15,6 +15,10 @@ class Property(Enum):
     COMPLETADOS = "Pomodoros Completados"
     FECHA_LIM = "Fecha Límite"
     CATEGORIA = "Categoría"
+
+def _prop_value(props: dict, prop: Property, key: str):
+    """Valor de una propiedad de Notion, o None si falta o está vacía."""
+    return (props.get(prop.value) or {}).get(key)
 
 class SortMethods(Enum):
     EXCLUDE_DONE = auto()
@@ -45,23 +49,26 @@ class Notion:
             name_list = props.get(Property.NAME.value, {}).get("title", [])
             name = name_list[0]["text"]["content"] if name_list else None
 
-            estado_raw = props.get(Property.ESTADO.value, {}).get("status", {}).get("name", "")
-            prioridad_raw = props.get(Property.PRIORIDAD.value, {}).get("select", {}).get("name", "")
-            estimados = props.get(Property.ESTIMADOS.value, {}).get("number", 0)
-            completados = props.get(Property.COMPLETADOS.value, {}).get("number", 0)
-            fecha_val = props.get(Property.FECHA_LIM.value, {}).get("date", {}).get("start", None)
+            # Notion devuelve null (no {}) en los campos vacíos: cada acceso cae a un valor por defecto
+            estado_raw = (_prop_value(props, Property.ESTADO, "status") or {}).get("name") or ""
+            prioridad_raw = (_prop_value(props, Property.PRIORIDAD, "select") or {}).get("name") or ""
+            estimados = _prop_value(props, Property.ESTIMADOS, "number") or 0
+            completados = _prop_value(props, Property.COMPLETADOS, "number") or 0
+            fecha_val = (_prop_value(props, Property.FECHA_LIM, "date") or {}).get("start")
 
-            categoria_prop = props.get(Property.CATEGORIA.value, {})
+            categoria_prop = props.get(Property.CATEGORIA.value) or {}
             if "multi_select" in categoria_prop:
-                categorias_raw = [cat.get("name") for cat in categoria_prop.get("multi_select", [])]
+                categorias_raw = [cat.get("name") for cat in (categoria_prop.get("multi_select") or [])]
             elif "select" in categoria_prop:
-                categorias_raw = [categoria_prop.get("select", {}).get("name")]
+                categorias_raw = [(categoria_prop.get("select") or {}).get("name")]
             else:
                 categorias_raw = []
 
             estado = Encoder.status_encode(estado_raw)
             prioridad = Encoder.priority_encode(prioridad_raw)
-            categorias = [Encoder.category_encode(cat) for cat in categorias_raw]
+            categorias = [Encoder.category_encode(cat) for cat in categorias_raw if cat]
+            if not categorias:
+                categorias = [CategoryNum.na.value]  # sin categoría -> "NA" en el dispositivo
 
             tasks.append({
                 "id": str(id), #id
