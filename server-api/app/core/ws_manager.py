@@ -1,7 +1,11 @@
 from fastapi import WebSocket
 from typing import Dict
+import logging
 import uuid
 import json
+
+log = logging.getLogger(__name__)
+
 
 class ConnectionManager:
     def __init__(self):
@@ -17,7 +21,7 @@ class ConnectionManager:
         self.active_connections.pop(client_id, None)
 
     async def send_to_all(self, message: str):
-        for ws in self.active_connections.values():
+        for ws in list(self.active_connections.values()):
             await ws.send_text(message)
 
     async def send_to(self, client_id: str, message: str):
@@ -27,9 +31,14 @@ class ConnectionManager:
 
     async def broadcast(self, message: object):
         try:
-            json_string = json.dumps(message)
+            json_string = json.dumps(message, ensure_ascii=False)
         except TypeError as e:
-            print(f"ERROR DE SERIALIZACIÓN: {e}")
+            log.error("Error de serialización: %s", e)
             return
-        for connection in self.active_connections.values():
-            await connection.send_text(json_string)
+        # Un cliente caído no debe impedir que los demás reciban la lista
+        for client_id, connection in list(self.active_connections.items()):
+            try:
+                await connection.send_text(json_string)
+            except Exception as e:
+                log.warning("Cliente %s sin respuesta, se descarta: %s", client_id, e)
+                self.disconnect(client_id)

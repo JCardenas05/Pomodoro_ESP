@@ -8,6 +8,9 @@ class Config:
 
     ENVIRONMENT: str = os.getenv("ENVIRONMENT", "development")
     DEBUG: bool = os.getenv("DEBUG", "false").lower() in ("1", "true", "yes")
+    # Token compartido con el dispositivo para escribir en Notion (PATCH /tasks/{id} y "upd" por
+    # WebSocket). Sin él, la API solo lee. Generar con: python -c "import secrets; print(secrets.token_urlsafe(32))"
+    DEVICE_TOKEN: str | None = os.getenv("DEVICE_TOKEN") or None
 
     class Notion:
         TOKEN: str = os.getenv("NOTION_TOKEN")
