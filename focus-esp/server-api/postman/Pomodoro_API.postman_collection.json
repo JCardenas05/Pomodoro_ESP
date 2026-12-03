@@ -1,0 +1,486 @@
+{
+  "info": {
+    "_postman_id": "b8d4b8b4-977c-4bc0-978e-4f2b55850024",
+    "name": "Pomodoro ESP API",
+    "description": "Pruebas del backend FastAPI (server-api) que conecta el dispositivo Pomodoro con Notion.\n\nElige el entorno **Pomodoro - Local** o **Pomodoro - Producción** (variable `baseUrl`).\n\nEl WebSocket `/ws` no se puede guardar en una colección v2.1: créalo en Postman con *New → WebSocket* usando `wss://api.j-cardenas.com/ws` (o `ws://localhost:8000/ws`). Al conectar, el servidor envía la lista de tareas.\n\n⚠️ `GET /tasks` y `POST /notion-webhook` reenvían las tareas a los dispositivos conectados.\n\nEscrituras (`PATCH /tasks/{id}`): el entorno necesita `deviceToken` (no se guarda en git; ponlo en el valor *current* del entorno) y la colección `taskId`. Por WebSocket, conecta con la cabecera `Authorization: Bearer <token>` y envía `{\"t\":\"upd\",\"id\":\"…\",\"rev\":1,\"done\":true}`: responde un `ack`.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "Dispositivo (lo que usa el firmware)",
+      "item": [
+        {
+          "name": "Resumen de tareas (dashboard)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Status 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"Responde en menos de 15 s\", () => pm.expect(pm.response.responseTime).to.be.below(15000));",
+                  "const j = pm.response.json();",
+                  "pm.test(\"Tiene tp, cp, tt, ct como enteros\", () => {",
+                  "  [\"tp\",\"cp\",\"tt\",\"ct\"].forEach(k => pm.expect(j[k], k).to.be.a(\"number\"));",
+                  "});",
+                  "pm.test(\"Los conteos caben en uint8_t (0-255) como espera el firmware\", () => {",
+                  "  [\"tp\",\"cp\",\"tt\",\"ct\"].forEach(k => pm.expect(j[k], k).to.be.within(0, 255));",
+                  "});",
+                  "pm.test(\"Completados <= totales\", () => {",
+                  "  pm.expect(j.cp).to.be.at.most(j.tp);",
+                  "  pm.expect(j.ct).to.be.at.most(j.tt);",
+                  "});",
+                  "pm.test(\"t3 es una lista de máximo 3 {k, v}\", () => {",
+                  "  pm.expect(j.t3).to.be.an(\"array\");",
+                  "  pm.expect(j.t3.length).to.be.at.most(3);",
+                  "  j.t3.forEach(c => { pm.expect(c).to.have.property(\"k\"); pm.expect(c).to.have.property(\"v\"); });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/summary-tasks",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "summary-tasks"
+              ]
+            },
+            "description": "Resumen que consume la pantalla Dashboard del firmware (`api_task_summary_t`).\n\nCampos:\n- `tp` pomodoros totales\n- `cp` pomodoros completados\n- `tt` tareas totales\n- `ct` tareas completadas\n- `t3` top de categorías: lista de `{k: categoría, v: cantidad}` (máx. 3, el firmware usa `top[3]`).\n\nConsulta Notion en cada llamada."
+          }
+        },
+        {
+          "name": "Refrescar tareas desde Notion",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Status 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"Responde en menos de 15 s\", () => pm.expect(pm.response.responseTime).to.be.below(15000));",
+                  "const j = pm.response.json();",
+                  "pm.test(\"status = ok\", () => pm.expect(j.status).to.eql(\"ok\"));",
+                  "pm.test(\"flag es booleano\", () => pm.expect(j.flag).to.be.a(\"boolean\"));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/tasks",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "tasks"
+              ]
+            },
+            "description": "Vuelve a leer la base de Notion y, si hay datos, **envía la lista actualizada por WebSocket a todos los dispositivos conectados** (efecto visible en las pantallas).\n\nRespuesta: `{status: \"ok\", flag: <bool>}` — `flag` indica si la lectura de Notion trajo datos."
+          }
+        }
+      ]
+    },
+    {
+      "name": "Escritura (dispositivo)",
+      "description": "Lo mismo que el dispositivo envía por WebSocket (`{\"t\":\"upd\", ...}`), por HTTP. Requiere `deviceToken` (el `DEVICE_TOKEN` del `.env` del servidor) y `taskId` (id de una página de la base; cópialo de `GET /tasks` por WebSocket o de la URL de Notion). ⚠️ Escribe en Notion de verdad: usa una tarea de prueba.",
+      "item": [
+        {
+          "name": "Marcar hecha",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Status 200\", () => pm.response.to.have.status(200));",
+                  "const j = pm.response.json();",
+                  "pm.test(\"Devuelve la tarea con las claves del firmware\", () => {",
+                  "  [\"id\",\"tsk\",\"sts\",\"pri\",\"est\",\"cmp\",\"dl\",\"cat\",\"rem\",\"pom\"].forEach(k => pm.expect(j).to.have.property(k));",
+                  "});",
+                  "pm.test(\"Queda completada (sts 5)\", () => pm.expect(j.sts).to.eql(5));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{deviceToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"done\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/tasks/{{taskId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "tasks",
+                "{{taskId}}"
+              ]
+            },
+            "description": "Pone Estado = Completada. Requiere `deviceToken` (el `DEVICE_TOKEN` del `.env` del servidor) y `taskId` (id de una página de la base; cópialo de `GET /tasks` por WebSocket o de la URL de Notion). ⚠️ Escribe en Notion de verdad: usa una tarea de prueba."
+          }
+        },
+        {
+          "name": "Fijar pomodoros completados",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Status 200\", () => pm.response.to.have.status(200));",
+                  "const j = pm.response.json();",
+                  "pm.test(\"Devuelve la tarea con las claves del firmware\", () => {",
+                  "  [\"id\",\"tsk\",\"sts\",\"pri\",\"est\",\"cmp\",\"dl\",\"cat\",\"rem\",\"pom\"].forEach(k => pm.expect(j).to.have.property(k));",
+                  "});",
+                  "pm.test(\"cmp = 2\", () => pm.expect(j.cmp).to.eql(2));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{deviceToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"cmp\": 2\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/tasks/{{taskId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "tasks",
+                "{{taskId}}"
+              ]
+            },
+            "description": "Valor absoluto (no suma): reintentar no cuenta dos veces. 0-255. Requiere `deviceToken` (el `DEVICE_TOKEN` del `.env` del servidor) y `taskId` (id de una página de la base; cópialo de `GET /tasks` por WebSocket o de la URL de Notion). ⚠️ Escribe en Notion de verdad: usa una tarea de prueba."
+          }
+        },
+        {
+          "name": "Posponer recordatorio",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Status 200\", () => pm.response.to.have.status(200));",
+                  "const j = pm.response.json();",
+                  "pm.test(\"Devuelve la tarea con las claves del firmware\", () => {",
+                  "  [\"id\",\"tsk\",\"sts\",\"pri\",\"est\",\"cmp\",\"dl\",\"cat\",\"rem\",\"pom\"].forEach(k => pm.expect(j).to.have.property(k));",
+                  "});",
+                  "pm.test(\"rem fijado\", () => pm.expect(j.rem).to.be.a(\"string\"));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{deviceToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"rem\": \"2026-12-05T15:40:00-05:00\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/tasks/{{taskId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "tasks",
+                "{{taskId}}"
+              ]
+            },
+            "description": "Fija la propiedad Recordatorio (ISO 8601 con desfase o Z). Requiere que la base tenga la propiedad `Recordatorio` (fecha). Requiere `deviceToken` (el `DEVICE_TOKEN` del `.env` del servidor) y `taskId` (id de una página de la base; cópialo de `GET /tasks` por WebSocket o de la URL de Notion). ⚠️ Escribe en Notion de verdad: usa una tarea de prueba."
+          }
+        },
+        {
+          "name": "Borrar recordatorio",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Status 200\", () => pm.response.to.have.status(200));",
+                  "const j = pm.response.json();",
+                  "pm.test(\"Devuelve la tarea con las claves del firmware\", () => {",
+                  "  [\"id\",\"tsk\",\"sts\",\"pri\",\"est\",\"cmp\",\"dl\",\"cat\",\"rem\",\"pom\"].forEach(k => pm.expect(j).to.have.property(k));",
+                  "});",
+                  "pm.test(\"rem vacío\", () => pm.expect(j.rem).to.eql(null));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{deviceToken}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"rem\": null\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/tasks/{{taskId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "tasks",
+                "{{taskId}}"
+              ]
+            },
+            "description": "`rem: null` vacía el Recordatorio. Requiere `deviceToken` (el `DEVICE_TOKEN` del `.env` del servidor) y `taskId` (id de una página de la base; cópialo de `GET /tasks` por WebSocket o de la URL de Notion). ⚠️ Escribe en Notion de verdad: usa una tarea de prueba."
+          }
+        },
+        {
+          "name": "Sin token (debe fallar con 401)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"401 sin token válido\", () => pm.response.to.have.status(401));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"done\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/tasks/{{taskId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "tasks",
+                "{{taskId}}"
+              ]
+            },
+            "description": "Comprueba que sin token no se puede escribir."
+          }
+        }
+      ]
+    },
+    {
+      "name": "Administración",
+      "item": [
+        {
+          "name": "Conexiones WebSocket activas",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Status 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"Responde en menos de 15 s\", () => pm.expect(pm.response.responseTime).to.be.below(15000));",
+                  "const j = pm.response.json();",
+                  "pm.test(\"Es una lista\", () => pm.expect(j).to.be.an(\"array\"));",
+                  "console.log(\"Clientes conectados:\", j.length, j);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/conections",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "conections"
+              ]
+            },
+            "description": "IDs de los clientes WebSocket conectados (cada dispositivo encendido debería aparecer aquí).\n\nNota: la ruta está escrita `conections` (con una sola n) en el backend."
+          }
+        },
+        {
+          "name": "Documentación OpenAPI",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Status 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"Responde en menos de 15 s\", () => pm.expect(pm.response.responseTime).to.be.below(15000));",
+                  "const j = pm.response.json();",
+                  "pm.test(\"Incluye las rutas principales\", () => {",
+                  "  [\"/tasks\",\"/summary-tasks\",\"/conections\",\"/notion-webhook\"].forEach(p => pm.expect(j.paths, p).to.have.property(p));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/openapi.json",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openapi.json"
+              ]
+            },
+            "description": "Esquema OpenAPI generado por FastAPI. La UI interactiva está en `{{baseUrl}}/docs`."
+          }
+        }
+      ]
+    },
+    {
+      "name": "Webhook de Notion (simulado)",
+      "item": [
+        {
+          "name": "Simular evento de Notion",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"Status 200\", () => pm.response.to.have.status(200));",
+                  "pm.test(\"Responde en menos de 15 s\", () => pm.expect(pm.response.responseTime).to.be.below(15000));",
+                  "pm.test(\"status = ok\", () => pm.expect(pm.response.json().status).to.eql(\"ok\"));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/notion-webhook?type=postman-test",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "notion-webhook"
+              ],
+              "query": [
+                {
+                  "key": "type",
+                  "value": "postman-test"
+                }
+              ]
+            },
+            "description": "Simula el aviso que Notion envía cuando cambia una página. El backend ignora el cuerpo: solo vuelve a leer Notion y **reenvía las tareas por WebSocket a todos los dispositivos**.\n\nEl parámetro `type` solo se imprime en el log del servidor.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"type\": \"page.properties_updated\",\n  \"entity\": {\n    \"id\": \"00000000-0000-0000-0000-000000000000\",\n    \"type\": \"page\"\n  },\n  \"data\": {\n    \"parent\": {\n      \"type\": \"database\"\n    }\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "https://api.j-cardenas.com",
+      "type": "string"
+    },
+    {
+      "key": "taskId",
+      "value": "",
+      "type": "string"
+    }
+  ]
+}
