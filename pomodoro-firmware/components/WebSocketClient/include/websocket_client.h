@@ -1,40 +1,37 @@
 #ifndef WEBSOCKET_CLIENT_H
 #define WEBSOCKET_CLIENT_H
-
+/*
+ * Cliente WebSocket de Focus_ESP: solo transporte. Entrega cada mensaje de texto completo
+ * (reensamblado si llegó en trozos y terminado en '\0'); el parseo lo hace quien lo recibe
+ * (main/store/task_store.c).
+ */
 #include <stdbool.h>
+#include <stddef.h>
 #include "esp_err.h"
 
-#define API_MAX_TASKS 20
-#define API_MAX_TASK_TEXT_LEN 50
+#define WS_MAX_MESSAGE_BYTES (16 * 1024)   // mensajes más grandes se descartan
 
-// Estructura para una tarea
-typedef struct {
-    char id[37];  // ID de la tarea en la API
-    char text[API_MAX_TASK_TEXT_LEN];
-    int priority;
-    uint8_t category;
-} ws_task_t;
-
-// Estructura para la respuesta de la API
-typedef struct {
-    ws_task_t tasks[API_MAX_TASKS];
-    int task_count;
-    bool success;
-    char error_message[50];
-} ws_response_t;
-
-typedef void (*ws_tasks_updated_cb_t)(const ws_response_t *response);
+typedef void (*ws_message_cb_t)(const char *text, size_t len);
 typedef void (*ws_net_error_cb_t)(const char *message, bool is_error);
 
-// Configuración del cliente API
 typedef struct {
-    char base_url[30];
-    char endpoint[30];
-    int timeout_sec;
-    ws_tasks_updated_cb_t tasks_callback; //funcion que se llama cuando se reciben datos 
-    ws_net_error_cb_t ws_error_callback; //funcion que se llama cuando hay un error
+    char base_url[64];                 // p. ej. "wss://servidor"
+    char endpoint[30];                 // p. ej. "/ws"
+    char auth_token[64];               // si no está vacío: cabecera "Authorization: Bearer …"
+    int timeout_sec;                   // sin datos (ni ping) durante este tiempo: se cierra
+    ws_message_cb_t message_callback;  // llamado desde la tarea interna del cliente (pila 8 KB)
+    ws_net_error_cb_t ws_error_callback;
 } ws_client_config_t;
 
+/* Conecta y bloquea hasta que la conexión termina (cierre del servidor o timeout sin datos).
+ * Mientras tanto el cliente se reconecta solo ante cortes de red. Para mantener la
+ * sincronización, llamarla en bucle. */
 void websocket_app_start(const ws_client_config_t *config);
 
-#endif 
+/* Envía un mensaje de texto si hay conexión (seguro desde cualquier tarea). */
+esp_err_t websocket_send_text(const char *text, size_t len, int timeout_ms);
+
+/* Hay una conexión abierta con el servidor. */
+bool websocket_is_connected(void);
+
+#endif

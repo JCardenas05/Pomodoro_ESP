@@ -1,57 +1,45 @@
-menu "Example Configuration"
-    config LV_MEM_SIZE_KILOBYTES
-        int "Size of the memory used by `lv_mem_alloc` in kilobytes (>= 2kB)"
-        default 48
-            
-    config LV_USE_DEMO_WIDGETS
-        bool "Show some widget"
-        default y
-        
-    config LV_DEMO_WIDGETS_SLIDESHOW
-        bool "Enable slide show"
-        depends on LV_USE_DEMO_WIDGETS
-        default y
+menu "Focus device"
 
-    config LV_USE_DEMO_KEYPAD_AND_ENCODER
-        bool "Demonstrate the usage of encoder and keyboard"
-        default y
+    config FOCUS_WIFI_SSID
+        string "WiFi SSID"
+        default ""
+        help
+            No lo pongas en sdkconfig.defaults: usa secrets.sdkconfig (fuera de git).
 
-    config LV_USE_DEMO_BENCHMARK
-        bool "Benchmark your system"
-        default y
+    config FOCUS_WIFI_PASSWORD
+        string "WiFi password"
+        default ""
 
-    config LV_USE_DEMO_STRESS
-        bool "Stress test for LVGL"
-        default y
+    config FOCUS_SERVER_HOST
+        string "Host del backend (sin https://)"
+        default "api.j-cardenas.com"
+        help
+            Se conecta a wss://<host>/ws. Para probar con un servidor local sin TLS se puede
+            poner la URL completa, p. ej. "ws://192.168.1.10:8000".
 
-    config LV_USE_DEMO_MUSIC
-        bool "Music player demo"
-        default y
+    config FOCUS_API_TOKEN
+        string "Token del dispositivo para escribir en Notion"
+        default ""
+        help
+            Igual al DEVICE_TOKEN del .env del backend. Va en secrets.sdkconfig (fuera de git).
+            Vacío: el dispositivo solo lee; los cambios quedan en la cola local.
 
-    
-    config LV_FONT_MONTSERRAT_12
-        bool "Enable Montserrat 12"
-        default y if !LV_CONF_MINIMAL
+    config FOCUS_WEATHER_LAT
+        string "Latitud para la temperatura (Open-Meteo)"
+        default ""
+        help
+            Decimal, p. ej. "4.61". Vacío: no se muestra la temperatura. Va en secrets.sdkconfig.
 
-    config LV_FONT_MONTSERRAT_14
-        bool "Enable Montserrat 14"
-        default y if !LV_CONF_MINIMAL
+    config FOCUS_WEATHER_LON
+        string "Longitud para la temperatura (Open-Meteo)"
+        default ""
+        help
+            Decimal, p. ej. "-74.08".
 
-    config LV_FONT_MONTSERRAT_16
-        bool "Enable Montserrat 16"
-        default y if !LV_CONF_MINIMAL
-        
+    config FOCUS_TIMEZONE
+        string "Zona horaria (formato POSIX TZ)"
+        default "<-05>5"
+        help
+            Colombia (UTC-5, sin horario de verano) = "<-05>5".
 
-
-    config BT_ENABLED
-        bool "Select this option to enable Bluetooth"
-        default y 
-
-    config BT_BLE_50_FEATURES_SUPPORTED
-        bool "Enabling this option activates BLE 5.0 features"
-        default y 
-        
-    config BT_BLE_42_FEATURES_SUPPORTED
-        bool "This enables BLE 4.2 features."
-        default y 
 endmenu

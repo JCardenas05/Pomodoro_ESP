@@ -12,12 +12,14 @@ static const char *TAG = "POMODORO";
 
 static pomodoro_config_t s_config;
 static pomodoro_state_t s_current_state = P_STATE_STOPPED;
+static pomodoro_state_t s_state_before_pause = P_STATE_FOCUS; // estado a retomar al reanudar
 static uint16_t s_remaining_time_sec = 0;
 static uint8_t s_cycle_count = 0; // Contador de ciclos FOCUS completados
 static pomodoro_callback_t s_callback = NULL;
 
-extern char clock_time[CLOCK_TIME_SIZE];
-extern float pomo_time_progress;
+// Estado de presentación propio del módulo (antes eran variables de la UI de EEZ)
+static char clock_time[CLOCK_TIME_SIZE] = "00:00";
+static float pomo_time_progress = 0.0f;
 
 // Mutex para la seguridad de hilos
 static SemaphoreHandle_t s_pomodoro_mutex;
@@ -50,6 +52,9 @@ static void set_new_interval(pomodoro_state_t new_state) {
             s_remaining_time_sec = 0;
             break;
     }
+    // Presentación coherente desde el primer instante (antes esperaba al siguiente tick)
+    snprintf(clock_time, CLOCK_TIME_SIZE, "%02d:%02d", s_remaining_time_sec / 60, s_remaining_time_sec % 60);
+    pomo_time_progress = 0.0f;
     ESP_LOGI(TAG, "Nuevo estado: %d, Duracion: %d s", new_state, s_remaining_time_sec);
 }
 
@@ -146,7 +151,14 @@ void pomodoro_init(const pomodoro_config_t *config, QueueHandle_t queue) {
     }
     
     if (xTaskGetHandle("PomodoroTask") == NULL) {
-        xTaskCreate(pomodoro_task, "PomodoroTask", 2048, NULL, 3, NULL);
+        xTaskCreate(pomodoro_task, "PomodoroTask", 3072, NULL, 3, NULL);
+    }
+}
+
+void pomodoro_set_config(const pomodoro_config_t *config) {
+    if (xSemaphoreTake(s_pomodoro_mutex, portMAX_DELAY) == pdTRUE) {
+        memcpy(&s_config, config, sizeof(pomodoro_config_t));
+        xSemaphoreGive(s_pomodoro_mutex);
     }
 }
 
@@ -163,6 +175,7 @@ void pomodoro_start(void) {
 void pomodoro_pause(void) {
     if (xSemaphoreTake(s_pomodoro_mutex, portMAX_DELAY) == pdTRUE) {
         if (s_current_state == P_STATE_FOCUS || s_current_state == P_STATE_SHORT_BREAK || s_current_state == P_STATE_LONG_BREAK) {
+            s_state_before_pause = s_current_state;
             s_current_state = P_STATE_PAUSED;
             ESP_LOGI(TAG, "Temporizador Pausado");
         }
@@ -173,15 +186,7 @@ void pomodoro_pause(void) {
 void pomodoro_resume(void) {
     if (xSemaphoreTake(s_pomodoro_mutex, portMAX_DELAY) == pdTRUE) {
         if (s_current_state == P_STATE_PAUSED) {
-            // Retomar el estado que estaba activo antes de pausar (asumimos el último intervalo)
-            // Se puede mejorar guardando el estado previo antes de la pausa.
-            if (s_cycle_count >= s_config.cycles_before_long_break) {
-                 s_current_state = P_STATE_LONG_BREAK;
-            } else if (s_cycle_count % 2 == 0) { // Simple heurística: par=focus, impar=break
-                 s_current_state = P_STATE_FOCUS; 
-            } else {
-                 s_current_state = P_STATE_SHORT_BREAK;
-            }
+            s_current_state = s_state_before_pause;
             ESP_LOGI(TAG, "Temporizador Reanudado");
         }
         xSemaphoreGive(s_pomodoro_mutex);
@@ -194,6 +199,7 @@ void pomodoro_reset(void) {
         s_remaining_time_sec = 0;
         s_cycle_count = 0;
         snprintf(clock_time, CLOCK_TIME_SIZE, "00:00");
+        pomo_time_progress = 0.0f;
         ESP_LOGI(TAG, "Temporizador Reiniciado");
         xSemaphoreGive(s_pomodoro_mutex);
     }
@@ -219,6 +225,13 @@ uint16_t pomodoro_get_remaining_time(void) {
     return time;
 }
 
+bool pomodoro_get_time_str(char *buffer, size_t buffer_size) {
+    if (!buffer || buffer_size < 6) return false;
+    uint16_t sec = pomodoro_get_remaining_time();
+    snprintf(buffer, buffer_size, "%02u:%02u", (unsigned)(sec / 60), (unsigned)(sec % 60));
+    return true;
+}
+
 uint8_t pomodoro_get_cycle_count(void) {
     uint8_t count = 0;
     if (xSemaphoreTake(s_pomodoro_mutex, portMAX_DELAY) == pdTRUE) {
@@ -226,4 +239,22 @@ uint8_t pomodoro_get_cycle_count(void) {
         xSemaphoreGive(s_pomodoro_mutex);
     }
     return count;
+}
+
+float pomodoro_get_progress(void) {
+    float value = 0.0f;
+    if (xSemaphoreTake(s_pomodoro_mutex, portMAX_DELAY) == pdTRUE) {
+        value = pomo_time_progress;
+        xSemaphoreGive(s_pomodoro_mutex);
+    }
+    return value;
+}
+
+pomodoro_state_t pomodoro_get_phase(void) {
+    pomodoro_state_t state = P_STATE_STOPPED;
+    if (xSemaphoreTake(s_pomodoro_mutex, portMAX_DELAY) == pdTRUE) {
+        state = (s_current_state == P_STATE_PAUSED) ? s_state_before_pause : s_current_state;
+        xSemaphoreGive(s_pomodoro_mutex);
+    }
+    return state;
 }

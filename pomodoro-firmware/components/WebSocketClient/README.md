@@ -1,36 +1,29 @@
-Main code
+# WebSocketClient
 
-```
-#include <stdio.h>
-#include "websocket_client.h"
-#include "wifi_connect.h"
-#include "esp_log.h"
-#include "esp_err.h"
+Transporte WebSocket de Focus_ESP: conecta a `base_url + endpoint` (TLS con el bundle de
+certificados de ESP-IDF), reensambla cada mensaje de texto aunque llegue en trozos y lo entrega
+completo, terminado en `'\0'`, a `message_callback`. No interpreta el contenido: el parseo de
+las tareas está en `main/store/task_json.c`.
 
-static const char *TAG = "MAIN";
-
-void app_main(void)
+```c
+static void on_message(const char *text, size_t len)
 {
-    const char *ssid = "MI2";
-    const char *pass = "krdenas05";
+    task_store_set_from_json(text, len);
+}
 
+static ws_client_config_t cfg = {
+    .base_url = "wss://servidor",
+    .endpoint = "/ws",
+    .timeout_sec = 120,              // sin datos ni pings: se cierra
+    .message_callback = on_message,
+    .ws_error_callback = on_error,
+};
 
-    if (wifi_connect_sta(ssid, pass) != ESP_OK) {
-        ESP_LOGE(TAG, "WiFi connection failed");
-        return;
-    }
-
-    websocket_app_start();
-
+for (;;) {
+    websocket_app_start(&cfg);       // bloquea mientras la conexión sigue viva
+    vTaskDelay(pdMS_TO_TICKS(5000));
 }
 ```
 
-idf component
-
-```
-dependencies:
-  espressif/esp_websocket_client: "^1.5.0"
-  ## Required IDF version
-  idf:
-    version: ">=4.1.0"
-```
+Ante cortes de red el propio `esp_websocket_client` reconecta cada 10 s; `websocket_app_start`
+solo vuelve cuando el servidor cierra la conexión o pasan `timeout_sec` sin recibir nada.

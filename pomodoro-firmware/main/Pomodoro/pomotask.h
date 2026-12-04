@@ -37,6 +37,11 @@ typedef void (*pomodoro_callback_t)(pomodoro_state_t finished_state);
 void pomodoro_init(const pomodoro_config_t *config, QueueHandle_t queue);
 
 /**
+ * @brief Cambia las duraciones. Se aplican desde el siguiente intervalo.
+ */
+void pomodoro_set_config(const pomodoro_config_t *config);
+
+/**
  * @brief Inicia el temporizador desde el estado inicial (Focus).
  */
 void pomodoro_start(void);
@@ -81,5 +86,15 @@ bool pomodoro_get_time_str(char *buffer, size_t buffer_size);
  * @return Número de ciclos completados.
  */
 uint8_t pomodoro_get_cycle_count(void);
+
+/**
+ * @brief Progreso del intervalo actual, 0..100 (para el anillo de la pantalla de enfoque).
+ */
+float pomodoro_get_progress(void);
+
+/**
+ * @brief Fase del intervalo actual aunque esté en pausa (FOCUS, SHORT_BREAK, LONG_BREAK o STOPPED).
+ */
+pomodoro_state_t pomodoro_get_phase(void);
 
 #endif // POMODORO_H

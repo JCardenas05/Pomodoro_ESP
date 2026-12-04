@@ -1,100 +1,131 @@
 #include "LVGL_Driver.h"
+#include "ST7789.h"
+#include "board.h"
+#include "esp_heap_caps.h"
+#include "esp_timer.h"
+#include "esp_log.h"
+#include "driver/i2c_master.h"
+#include "esp_lcd_touch_cst816s.h"
 
-static const char *TAG_LVGL = "WS_LVGL";
+static const char *TAG = "LVGL";
 
-static lv_color_t buf1[ LVGL_BUF_LEN ];
-static lv_color_t buf2[ LVGL_BUF_LEN];
-// static lv_color_t* buf1 = (lv_color_t*) heap_caps_malloc(LVGL_BUF_LEN , MALLOC_CAP_SPIRAM);
-// static lv_color_t* buf2 = (lv_color_t*) heap_caps_malloc(LVGL_BUF_LEN , MALLOC_CAP_SPIRAM);
-    
+/* Búferes parciales en RAM interna con DMA: el SPI los envía sin copias intermedias.
+ * 40 líneas x 320 px x 2 B = 25 KB cada uno, doble búfer -> se dibuja mientras se envía. */
+#define LVGL_BUF_LINES 40
+#define LVGL_BUF_BYTES (BOARD_LCD_H_RES * LVGL_BUF_LINES * sizeof(uint16_t))
 
-lv_disp_draw_buf_t disp_buf;                                                 // contains internal graphic buffer(s) called draw buffer(s)
-lv_disp_drv_t disp_drv;                                                      // contains callback functions
-    
-void example_increase_lvgl_tick(void *arg)
+static esp_lcd_touch_handle_t s_touch;
+static lv_point_t s_last_point;
+static i2c_master_bus_handle_t s_i2c_bus;
+static lvgl_touch_filter_t s_touch_filter;
+
+i2c_master_bus_handle_t LVGL_get_i2c_bus(void)
 {
-    /* Tell LVGL how many milliseconds has elapsed */
-    lv_tick_inc(EXAMPLE_LVGL_TICK_PERIOD_MS);
+    return s_i2c_bus;
 }
 
-bool example_notify_lvgl_flush_ready(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_io_event_data_t *edata, void *user_ctx)
+void LVGL_set_touch_filter(lvgl_touch_filter_t filter)
 {
-    lv_disp_drv_t *disp_driver = (lv_disp_drv_t *)user_ctx;
-    lv_disp_flush_ready(disp_driver);
+    s_touch_filter = filter;
+}
+
+static uint32_t tick_get_cb(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+static bool flush_ready_cb(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data_t *edata, void *user_ctx)
+{
+    lv_display_flush_ready((lv_display_t *)user_ctx);
     return false;
 }
 
-void example_lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_map)
+static void flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
 {
-    esp_lcd_panel_handle_t panel_handle = (esp_lcd_panel_handle_t) drv->user_data;
-    int offsetx1 = area->x1;
-    int offsetx2 = area->x2;
-    int offsety1 = area->y1;
-    int offsety2 = area->y2;
-    // copy a buffer's content to a specific area of the display
-    esp_lcd_panel_draw_bitmap(panel_handle, offsetx1 + Offset_X, offsety1 + Offset_Y, offsetx2 + Offset_X + 1, offsety2 + Offset_Y + 1, color_map);
+    // El ST7789 espera RGB565 big-endian
+    lv_draw_sw_rgb565_swap(px_map, lv_area_get_size(area));
+    esp_lcd_panel_draw_bitmap(panel_handle,
+                              area->x1 + BOARD_LCD_OFFSET_X, area->y1 + BOARD_LCD_OFFSET_Y,
+                              area->x2 + 1 + BOARD_LCD_OFFSET_X, area->y2 + 1 + BOARD_LCD_OFFSET_Y,
+                              px_map);
 }
 
-/* Rotate display and touch, when rotated screen in LVGL. Called when driver parameters are updated. */
-void example_lvgl_port_update_callback(lv_disp_drv_t *drv)
+static void touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
 {
-    esp_lcd_panel_handle_t panel_handle = (esp_lcd_panel_handle_t) drv->user_data;
+    esp_lcd_touch_point_data_t point = {0};
+    uint8_t count = 0;
 
-    switch (drv->rotated) {
-    case LV_DISP_ROT_NONE:
-        // Rotate LCD display
-        esp_lcd_panel_swap_xy(panel_handle, false);
-        esp_lcd_panel_mirror(panel_handle, true, false);
-        break;
-    case LV_DISP_ROT_90:
-        // Rotate LCD display
-        esp_lcd_panel_swap_xy(panel_handle, true);
-        esp_lcd_panel_mirror(panel_handle, true, true);
-        break;
-    case LV_DISP_ROT_180:
-        // Rotate LCD display
-        esp_lcd_panel_swap_xy(panel_handle, false);
-        esp_lcd_panel_mirror(panel_handle, false, true);
-        break;
-    case LV_DISP_ROT_270:
-        // Rotate LCD display
-        esp_lcd_panel_swap_xy(panel_handle, true);
-        esp_lcd_panel_mirror(panel_handle, false, false);
-        break;
+    esp_lcd_touch_read_data(s_touch);
+    if (esp_lcd_touch_get_data(s_touch, &point, &count, 1) == ESP_OK && count > 0) {
+        s_last_point.x = point.x;
+        s_last_point.y = point.y;
+        data->state = LV_INDEV_STATE_PRESSED;
+    } else {
+        data->state = LV_INDEV_STATE_RELEASED;
     }
+    if (s_touch_filter && s_touch_filter(data->state == LV_INDEV_STATE_PRESSED)) {
+        data->state = LV_INDEV_STATE_RELEASED;
+    }
+    data->point = s_last_point;
 }
 
-//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-lv_disp_t *disp;
-void LVGL_Init(void)
+static void touch_init(void)
 {
-    ESP_LOGI(TAG_LVGL, "Initialize LVGL library");
-    lv_init();
-    
-    lv_disp_draw_buf_init(&disp_buf, buf1, buf2, LVGL_BUF_LEN );                              // initialize LVGL draw buffers
-
-    ESP_LOGI(TAG_LVGL, "Register display driver to LVGL");
-    lv_disp_drv_init(&disp_drv);                                                                        // Create a new screen object and initialize the associated device
-    disp_drv.hor_res = EXAMPLE_LCD_H_RES;             
-    disp_drv.ver_res = EXAMPLE_LCD_V_RES;                                                     // Horizontal pixel count
-    // disp_drv.rotated = LV_DISP_ROT_90; // 图像旋转                                                            // Vertical axis pixel count
-    disp_drv.flush_cb = example_lvgl_flush_cb;                                                          // Function : copy a buffer's content to a specific area of the display
-    disp_drv.drv_update_cb = example_lvgl_port_update_callback;                                         // Function : Rotate display and touch, when rotated screen in LVGL. Called when driver parameters are updated. 
-    disp_drv.draw_buf = &disp_buf;                                                                      // LVGL will use this buffer(s) to draw the screens contents
-    disp_drv.user_data = panel_handle;                
-    ESP_LOGI(TAG_LVGL,"Register display indev to LVGL");                                                  // Custom display driver user data
-    disp = lv_disp_drv_register(&disp_drv);                                                  // Create screen objects
-    
-    /********************* LVGL *********************/
-    ESP_LOGI(TAG_LVGL, "Install LVGL tick timer");
-    // Tick interface for LVGL (using esp_timer to generate 2ms periodic event)
-    const esp_timer_create_args_t lvgl_tick_timer_args = {
-        .callback = &example_increase_lvgl_tick,
-        .name = "lvgl_tick"
+    const i2c_master_bus_config_t bus_config = {
+        .i2c_port = BOARD_TOUCH_I2C_NUM,
+        .sda_io_num = BOARD_TOUCH_PIN_SDA,
+        .scl_io_num = BOARD_TOUCH_PIN_SCL,
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .glitch_ignore_cnt = 7,
+        .flags.enable_internal_pullup = true,
     };
-    
-    esp_timer_handle_t lvgl_tick_timer = NULL;
-    ESP_ERROR_CHECK(esp_timer_create(&lvgl_tick_timer_args, &lvgl_tick_timer));
-    ESP_ERROR_CHECK(esp_timer_start_periodic(lvgl_tick_timer, EXAMPLE_LVGL_TICK_PERIOD_MS * 1000));
+    i2c_master_bus_handle_t i2c_bus = NULL;
+    ESP_ERROR_CHECK(i2c_new_master_bus(&bus_config, &i2c_bus));
+    s_i2c_bus = i2c_bus;
 
+    esp_lcd_panel_io_handle_t tp_io = NULL;
+    esp_lcd_panel_io_i2c_config_t tp_io_config = ESP_LCD_TOUCH_IO_I2C_CST816S_CONFIG();
+    ESP_ERROR_CHECK(esp_lcd_new_panel_io_i2c(i2c_bus, &tp_io_config, &tp_io));
+
+    const esp_lcd_touch_config_t tp_cfg = {
+        .x_max = BOARD_TOUCH_X_MAX,
+        .y_max = BOARD_TOUCH_Y_MAX,
+        .rst_gpio_num = BOARD_TOUCH_PIN_RST,
+        .int_gpio_num = BOARD_TOUCH_PIN_INT,
+        .flags = {
+            .swap_xy = BOARD_TOUCH_SWAP_XY,
+            .mirror_x = BOARD_TOUCH_MIRROR_X,
+            .mirror_y = BOARD_TOUCH_MIRROR_Y,
+        },
+    };
+    ESP_LOGI(TAG, "Touch CST816");
+    ESP_ERROR_CHECK(esp_lcd_touch_new_i2c_cst816s(tp_io, &tp_cfg, &s_touch));
+
+    lv_indev_t *indev = lv_indev_create();
+    lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
+    lv_indev_set_read_cb(indev, touch_read_cb);
+}
+
+lv_display_t *LVGL_Init(void)
+{
+    ESP_LOGI(TAG, "LVGL %d.%d.%d", LVGL_VERSION_MAJOR, LVGL_VERSION_MINOR, LVGL_VERSION_PATCH);
+    lv_init();
+    lv_tick_set_cb(tick_get_cb);
+
+    lv_display_t *disp = lv_display_create(BOARD_LCD_H_RES, BOARD_LCD_V_RES);
+    lv_display_set_color_format(disp, LV_COLOR_FORMAT_RGB565);
+
+    void *buf1 = heap_caps_malloc(LVGL_BUF_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    void *buf2 = heap_caps_malloc(LVGL_BUF_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    assert(buf1 && buf2);
+    lv_display_set_buffers(disp, buf1, buf2, LVGL_BUF_BYTES, LV_DISPLAY_RENDER_MODE_PARTIAL);
+    lv_display_set_flush_cb(disp, flush_cb);
+
+    const esp_lcd_panel_io_callbacks_t cbs = {
+        .on_color_trans_done = flush_ready_cb,
+    };
+    ESP_ERROR_CHECK(esp_lcd_panel_io_register_event_callbacks(panel_io_handle, &cbs, disp));
+
+    touch_init();
+    return disp;
 }
