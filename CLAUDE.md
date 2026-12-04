@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Focus_ESP is a desk device for task management, reminders and focus (optional pomodoro per task), built on the Waveshare ESP32-S3-Touch-LCD-2 and synced with Notion. **Read `CONTEXTO.md` first**: it holds the product vision, visual language, decisions and phase plan.
 
 - `pomodoro-firmware/` — ESP-IDF 5.3 (C) firmware, LVGL 9.2, hand-written UI (no EEZ Studio)
-- `server-api/` — FastAPI backend bridging the device and Notion (REST + WebSocket). **Mirror**: the source of truth is `~/Documentos/Pomodoro_ESP/server-api` (repo `JCardenas05/Pomodoro_ESP`, pushed to `main`; that checkout usually sits on a feature branch, so commit backend changes on `main` via a worktree). Copy changes here with rsync (excluding `.env`, `venv`).
+- `server-api/` — FastAPI backend bridging the device and Notion (REST + WebSocket). Single copy: this is the backend that runs in production.
 - `docs/incidencias/` — write-ups of production incidents
 
 ## Firmware (`pomodoro-firmware/`)

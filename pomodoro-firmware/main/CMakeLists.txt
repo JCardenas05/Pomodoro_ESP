@@ -1,35 +1,72 @@
 idf_component_register(
-    SRCS 
-        "main.c" 
-        "LCD_Driver/Vernon_ST7789T/Vernon_ST7789T.c" 
+    SRCS
+        "main.c"
         "LCD_Driver/ST7789.c"
         "LVGL_Driver/LVGL_Driver.c"
+        "LVGL_Driver/lv_mem_psram.c"
         "Pomodoro/pomotask.c"
-        "ui/ui.c"
-        "ui/screens.c"
-        "ui/styles.c"
-        "vars_ui.c"
-        "Task/task_ui.c"
-        "ui/ui_font_material_icons.c"
-        "ui/ui_font_material_icons_2.c"
-        "ui/ui_font_material_icons_1_32.c"
+        "store/task_store.c"
+        "store/task_json.c"
+        "store/reminders.c"
+        "store/settings.c"
+        "system/battery.c"
+        "system/imu.c"
+        "system/weather.c"
+        "gui/power.c"
+        "gui/screens/scr_settings.c"
+        "gui/theme.c"
+        "gui/gui.c"
+        "gui/nav.c"
+        "gui/reminder_ui.c"
+        "gui/components/ui_sheet.c"
+        "gui/screens/common.c"
+        "gui/screens/scr_today.c"
+        "gui/screens/scr_tasks.c"
+        "gui/screens/scr_detail.c"
+        "gui/screens/scr_focus.c"
+        "gui/components/ui_nav.c"
+        "gui/components/ui_card.c"
+        "gui/components/ui_list.c"
+        "gui/components/ui_chip.c"
+        "gui/components/ui_ring.c"
+        "gui/components/ui_button.c"
+        "gui/components/ui_check.c"
+        "gui/components/ui_banner.c"
+        "gui/fonts/inter_12_medium.c"
+        "gui/fonts/inter_14_regular.c"
+        "gui/fonts/inter_16_semibold.c"
+        "gui/fonts/inter_20_semibold.c"
+        "gui/fonts/inter_28_bold.c"
+        "gui/fonts/inter_48_digits.c"
+        "gui/fonts/lucide_14.c"
+        "gui/fonts/lucide_16.c"
+        "gui/fonts/lucide_20.c"
+        "gui/fonts/lucide_32.c"
 
-    INCLUDE_DIRS 
+    INCLUDE_DIRS
         "."
-        "./ui"
-        "./LCD_Driver/Vernon_ST7789T" 
-        "./LCD_Driver" 
-        "./LVGL_Driver" 
+        "./board"
+        "./LCD_Driver"
+        "./LVGL_Driver"
         "./Pomodoro"
-        "./Task"
-    REQUIRES 
-        Wifi_Connect
+        "./gui"
+        "./store"
+
+    REQUIRES
         esp_lcd
-        HTTPClient
+        esp_driver_i2c
+        esp_driver_ledc
+        esp_driver_gpio
+        esp_adc
+        esp_timer
+        esp_netif
+        nvs_flash
+        json
+        esp_http_client
+        Wifi_Connect
         WebSocketClient
-        ADC_Lib
 )
 
-
-
-
+# Asignador de LVGL (LVGL_Driver/lv_mem_psram.c): lvgl lo llama pero se enlaza después de main,
+# así que se fuerza al linker a incluir ese objeto.
+target_link_libraries(${COMPONENT_LIB} INTERFACE "-u lv_malloc_core")

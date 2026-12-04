@@ -1,16 +1,16 @@
 # Focus_ESP: contexto y visión del proyecto
 
 > Léelo antes de trabajar aquí. Describe **qué queremos construir y por qué**.
-> `CLAUDE.md` describe el código heredado tal como está hoy.
+> `CLAUDE.md` describe la estructura del código.
 
 ## 1. Origen
 
-Focus_ESP es una **copia aislada** de `~/Documentos/Pomodoro_ESP`, hecha el 2026-12-03 desde la rama `feat/soporte-esp32-s3` (commit `4418c1e` más los cambios sin commit de ese momento).
+Focus_ESP nació el 2026-12-03 como una copia aislada del proyecto Pomodoro_ESP (firmware para la ESP32-C6-LCD-1.47 y la S3, con UI hecha en EEZ Studio) para rediseñarlo sin romper el original.
+El 2026-12-04 pasó a ser la **versión definitiva** y reemplazó al proyecto original en este repositorio (`JCardenas05/Pomodoro_ESP`, rama `main`):
 
-- El proyecto original sigue intacto como referencia y respaldo. Aquí podemos romper cosas.
-- Repositorio git nuevo, sin historia ni remoto. No sube nada al repo original.
-- Se dejaron fuera `build/`, `managed_components/`, `venv/`, `backup_flash/`, los `sdkconfig.<placa>` generados y el proyecto EEZ (`pomodoro-ui-eez/`).
-- `server-api/.env` sí se copió: tiene el token de Notion y está en `.gitignore`. **No subirlo nunca.**
+- Se eliminaron el soporte para la C6, el proyecto EEZ (`pomodoro-ui-eez/`) y la UI generada.
+- `server-api/` es el backend único (antes había una copia en cada proyecto).
+- La historia anterior sigue en git: el último estado con C6/EEZ es el commit `e8710b5` y la rama `feat/soporte-esp32-s3`.
 
 ## 2. Qué queremos
 
@@ -39,13 +39,13 @@ Queremos un **dispositivo de escritorio para gestionar tareas y mantener el enfo
 - Pines y orientación en `pomodoro-firmware/main/board/board_s3_touch_lcd_2.h`, ya verificados en hardware: imagen correcta y scroll táctil corregido.
 - La placa **no trae buzzer ni motor de vibración**. Las notificaciones serán visuales (encender la pantalla, banner animado, pulso del backlight) salvo que agreguemos hardware (ver §9).
 - La placa **no trae RTC con batería**: la hora se obtiene por SNTP al conectar el WiFi.
-- **Solo esta placa.** La C6 se quitó del proyecto (decidido el 2026-12-03); sigue viva en el proyecto original.
+- **Solo esta placa.** El soporte para la C6 se quitó (decidido el 2026-12-03; eliminado del repo el 2026-12-04).
 
 ## 4. Lo que se reutiliza del proyecto original
 
-- **Capa de placas:**
-  - `main/board/*.h`, `Kconfig.projbuild` y `board.sh`.
-  - Compilar con `./board.sh s3 -p /dev/ttyACM0 flash monitor`.
+- **Capa de placa:**
+  - `main/board/board_s3_touch_lcd_2.h` y `Kconfig.projbuild`.
+  - Compilar con `idf.py -p /dev/ttyACM0 flash monitor` dentro de `pomodoro-firmware/`.
   - Antes, cargar ESP-IDF 5.3.1 con el alias `get_idf`.
 - **Drivers:**
   - LCD: `LCD_Driver/`.
@@ -214,8 +214,8 @@ Una tarea es "de enfoque" si tiene marcado `Usa Pomodoro` en Notion o `Pomodoros
    - Durante un pomodoro de enfoque solo avisan las tareas de prioridad alta; el resto espera al descanso (o a la pausa).
    - El estado de los avisos se guarda en NVS (clave `remind`): tras reiniciar no se repiten los ya atendidos.
    - Los avisos encienden la pantalla (fase 7).
-6. **Sincronización con Notion — HECHO (2026-12-03); backend en `main` de Pomodoro_ESP. Desplegado y probado en producción con la placa: posponer y marcar hecha llegan a Notion y el servidor los confirma.**
-   - Backend (`server-api`, fuente en el repo Pomodoro_ESP): el dispositivo escribe por el WebSocket que ya tiene abierto (`{"t":"upd",...}` → `{"t":"ack",...}`), sin abrir una segunda conexión TLS. El mismo cambio por HTTP: `PATCH /tasks/{id}` (para Postman). Marcar hecha, pomodoros completados (valor absoluto: reenviar no suma dos veces) y Recordatorio.
+6. **Sincronización con Notion — HECHO (2026-12-03); backend en `server-api/`. Desplegado y probado en producción con la placa: posponer y marcar hecha llegan a Notion y el servidor los confirma.**
+   - Backend (`server-api`): el dispositivo escribe por el WebSocket que ya tiene abierto (`{"t":"upd",...}` → `{"t":"ack",...}`), sin abrir una segunda conexión TLS. El mismo cambio por HTTP: `PATCH /tasks/{id}` (para Postman). Marcar hecha, pomodoros completados (valor absoluto: reenviar no suma dos veces) y Recordatorio.
    - Las escrituras exigen `DEVICE_TOKEN` (cabecera `Authorization: Bearer`). Sin él la API solo lee, como antes. El firmware lo lleva en `CONFIG_FOCUS_API_TOKEN` (`secrets.sdkconfig`); vacío = no envía nada y los cambios quedan en la cola.
    - Campos nuevos: `rem` (Recordatorio) y `pom` (Usa Pomodoro). El aviso usa el Recordatorio si existe y, si no, la hora de la fecha límite. Posponer escribe el Recordatorio en Notion.
    - Arreglos del backend: títulos con tildes, `/ws` envía la lista aunque el servidor acabe de arrancar (y aunque esté vacía), el webhook manda solo pendientes, un error de Notion ya no reenvía la lista vieja, consulta paginada. 15 pruebas con Notion simulado (`server-api/tests`) y colección de Postman con escrituras.
@@ -227,7 +227,7 @@ Una tarea es "de enfoque" si tiene marcado `Usa Pomodoro` en Notion o `Pomodoros
 ## 9. Decisiones y preguntas abiertas
 
 **Decidido (2026-12-03):**
-- Solo la S3; la C6 queda en el proyecto original.
+- Solo la S3; la C6 se eliminó del repo.
 - Sin buzzer ni vibración: los avisos son visuales (pantalla, banner, backlight).
 - LVGL 9.
 
@@ -238,7 +238,6 @@ Una tarea es "de enfoque" si tiene marcado `Usa Pomodoro` en Notion o `Pomodoros
 - ¿Idioma de la UI: solo español?
 - **Batería:** el porcentaje sale de la tensión (curva LiPo típica); no hay pin de carga, así que no se distingue "cargando" y con USB y batería llena marca 100 %.
 - **Lectura pública:** `/ws` y `/summary-tasks` siguen sin token (como antes): cualquiera con la URL puede leer las tareas. Solo las escrituras están protegidas.
-- **Firmware viejo (C6/S3 del proyecto original):** ahora recibe títulos con tildes, que su fuente no tiene.
 
 ## 10. Reglas para trabajar aquí
 

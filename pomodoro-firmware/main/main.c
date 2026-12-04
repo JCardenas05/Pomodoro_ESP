@@ -1,494 +1,317 @@
-#include "ST7789.h"
-#include "LVGL_Driver.h"
+/*
+ * Focus_ESP — firmware (fase 6: cambios del dispositivo sincronizados con Notion).
+ *
+ * Regla de hilos: solo lvgl_task toca LVGL. Las demás tareas (WiFi, WebSocket, pomodoro)
+ * escriben en el store o guardan sus datos aquí y publican un ui_message_t en ui_event_queue.
+ *
+ * Flujo de tareas: WebSocket → task_store_set_from_json() → callback del store →
+ * UI_EVENT_TASKS_UPDATED → lvgl_task → gui_tasks_changed() lee del store.
+ *
+ * Sincronización: los cambios hechos en el dispositivo quedan en la cola del store. sync_task
+ * envía uno a la vez por el WebSocket ({"t":"upd",...}) y espera el {"t":"ack",...} del
+ * servidor, que llega a on_ws_message y pasa a sync_task por s_ack_queue.
+ */
 #include <string.h>
-#include "esp_log.h"
-#include "esp_err.h"
+#include <time.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "ui/ui.h"
-#include "ui/screens.h"
-#include "lvgl.h"
-#include "ui/styles.h"
-#include "task_ui.h"
-#include "wifi_connect.h"
-#include "http_client.h"
-#include "websocket_client.h"
-#include "vars_ui.c"
-#include "adc_lib.h"
-#include "Pomodoro/pomotask.h"
-#include "actions.h"
+#include "freertos/semphr.h"
+#include "esp_log.h"
+#include "esp_netif_sntp.h"
+#include "esp_heap_caps.h"
+#include "nvs_flash.h"
+#include "cJSON.h"
+
+#include "ST7789.h"
+#include "LVGL_Driver.h"
+#include "gui.h"
+#include "theme.h"
 #include "ui_events.h"
+#include "task_store.h"
+#include "settings.h"
+#include "system/weather.h"
+#include "wifi_connect.h"
+#include "websocket_client.h"
+#include "Pomodoro/pomotask.h"
 
 static const char *TAG = "MAIN";
 
-#define SERVER_HOST "j-cardenas.com"
-
-#define API_BASE_URL "https://" SERVER_HOST // URL base del servidor de la API
-#define API_ENDPOINT "/tasks"
-
-#define NO_DATA_TIMEOUT_SEC 120
-#define WS_BASE_URL "wss://" SERVER_HOST // URL base del servidor WebSocket
-#define WS_ENDPOINT "/ws"
-
-#define GPIO_INPUT_IO_9     9
-#define GPIO_INPUT_PIN_SEL  ((1ULL<<GPIO_INPUT_IO_9))
-
-uint8_t current_page = SCREEN_ID_DASHBOARD;
-uint8_t num_pages = 3;
-uint8_t current_section_pomo = P_STATE_FOCUS;
+#define WS_ENDPOINT          "/ws"
+#define WS_NO_DATA_TIMEOUT_S 120
+#define WS_RETRY_DELAY_MS    5000
+#define SYNC_ACK_TIMEOUT_MS  15000   // sin respuesta: se reenvía
+#define SYNC_RETRY_MS        30000   // tras un fallo temporal (Notion caído, token rechazado)
 
 QueueHandle_t ui_event_queue;
 
-void update_task_focus(lv_obj_t *parent_obj);
+/* Último error de red (escrito por la tarea WebSocket, leído por lvgl_task) */
+static SemaphoreHandle_t s_data_mutex;
+static char s_net_error[64];
 
-static lv_obj_t *status_label;
-
-static adc_oneshot_unit_handle_t adc_handle;
-
-static SemaphoreHandle_t ui_mutex = NULL;
-
-typedef enum {
-    WIFI_CONNECTED,
-    WIFI_CONNECTING,
-    WIFI_DISCONNECTED,
-    WIFI_ERROR,
-
-} ui_wifi_status_t;
-
-const char *wifi_icons[] = {
-    "\ue63e", // Connected
-    "\ue4ca", // Connecting
-    "\uef1b", // ERROR
-    "\ue648"  // Disconnected
-};
-
-volatile bool wifi_connecting = false;
-uint8_t  wifi_icon_blink_status = COLOR_ID_DISABLED_COLOR;
-lv_timer_t *blink_timer;
-uint8_t i_connecting_icon = 0;
-
-void wifi_icon_blink_cb(lv_timer_t * timer){
-    uint8_t next_color = (wifi_icon_blink_status == COLOR_ID_DISABLED_COLOR) ? COLOR_ID_COLOR_TEXT_DB : COLOR_ID_DISABLED_COLOR;
-    wifi_icon_blink_status = next_color;
-    lv_obj_set_style_text_color(objects.wifi_connection, lv_color_hex(theme_colors[active_theme_index][wifi_icon_blink_status]), LV_PART_MAIN | LV_STATE_DEFAULT);
-}
-
-void animate_wifi_connecting_icon() {
-    static const char *conecting_icons[] = {"\ue4ca", "\ue4d9", "\ue63e"};
-    lv_label_set_text(objects.wifi_connection, conecting_icons[i_connecting_icon]);
-    i_connecting_icon = (i_connecting_icon + 1) % 3;
-}
-
-static inline float map_range(float value, float in_min, float in_max, float out_min, float out_max)
+static void post_event(ui_event_type_t type, int value)
 {
-    return (value - in_min) * (out_max - out_min) / (in_max - in_min) + out_min;
-}
-
-void update_dashboard_ui(api_response_t const* response) {
-    if (response == NULL) {
-        ESP_LOGE(TAG, "Response is NULL");
-        return;
-    }
-    int new_val_tasks = (int)(
-        ((float)response->pyload.summary.completed_tasks) /
-        (response->pyload.summary.total_tasks == 0 ? 1.0f : (float)response->pyload.summary.total_tasks)
-        * 100.0f
-    );
-    int new_val_pomodoros = (int)(
-        ((float)response->pyload.summary.completed_pomodoros) /
-        (response->pyload.summary.total_pomodoros == 0 ? 1.0f : (float)response->pyload.summary.total_pomodoros)
-        * 100.0f
-    );
-    lv_arc_set_value(objects.w_arc_tasks__arc, new_val_tasks);
-    lv_arc_set_value(objects.w_arc_pomo__arc, new_val_pomodoros);
-    uint8_t task_to_do = response->pyload.summary.total_tasks - response->pyload.summary.completed_tasks;
-    lv_obj_clean(objects.cat_top);
-    for (int i = 0; i < response->pyload.summary.top_count; i++) {
-        uint8_t value = map_range(response->pyload.summary.top[i].count, 0, task_to_do, 0, 100);
-        upsert_category_top_ui(objects.cat_top, response->pyload.summary.top[i].category, value, response->pyload.summary.top[i].count, i);
-    }
-    
-    ESP_LOGI(TAG, "Dashboard UI updated: Tasks %d%%, Pomodoros %d%%", new_val_tasks, new_val_pomodoros);
-}
-
-void fetch_dashboard_data_task(void *pvParameters) {
-    ESP_LOGI("NET_TASK", "Iniciando solicitud HTTP para Dashboard...");
-    esp_err_t err = http_get_summary();
-    if (err != ESP_OK) {
-        ESP_LOGE("NET_TASK", "Fallo al obtener resumen: %s", esp_err_to_name(err));
-    }
-    ui_message_t msg = {
-        .type = UI_EVENT_DASHBOARD_DATA_READY,
-    };
+    ui_message_t msg = { .type = type, .data.value = value };
     if (xQueueSend(ui_event_queue, &msg, 0) != pdPASS) {
-        ESP_LOGE("NET_TASK", "Fallo al enviar evento a la cola de UI.");
-    }
-    ESP_LOGI("NET_TASK", "Tarea de red finalizada. Eliminando...");
-    vTaskDelete(NULL);
-}
-
-esp_err_t start_dashboard_data_fetch() {
-    BaseType_t xReturned;
-    xReturned = xTaskCreate(fetch_dashboard_data_task, "DashboardFetch", 4096, NULL, 3, NULL);
-    if (xReturned != pdPASS) {
-        ESP_LOGE("MAIN", "Error al crear la tarea de red.");
-        return ESP_FAIL;
-    }
-    return ESP_OK;
-}
-
-static void switch_screen(uint8_t screen_id) {
-    current_page = screen_id;
-    loadScreen(current_page);
-    switch (screen_id) {
-    case SCREEN_ID_DASHBOARD:
-        start_dashboard_data_fetch();
-        break;  
-    case SCREEN_ID_TASKS:
-        break;
-    case SCREEN_ID_POMO_UI:
-        set_var_pomo_name_task(tasks[selected_task].title);
-        set_var_pomo_task_category(get_task_icon_data(tasks[selected_task].category).name);
-        pomodoro_start();
-        break;
-    default:
-        ESP_LOGI(TAG, "Screen ID %d not implemented", screen_id);
-        break;
+        ESP_LOGW(TAG, "Cola de UI llena, evento %d descartado", type);
     }
 }
 
-static void check_button(void *arg)
+static void post_net_error(const char *message)
 {
-    static const char *TAG = "BUTTON_TASK";
-    gpio_config_t io_conf = {};
-    io_conf.intr_type = GPIO_INTR_POSEDGE;
-    io_conf.pin_bit_mask = GPIO_INPUT_PIN_SEL;
-    io_conf.mode = GPIO_MODE_INPUT;
-    io_conf.pull_up_en = 1;
-    gpio_config(&io_conf);
-
-    bool prev_state = 0; // to debounce
-    bool curr_state = 0;
-    while (1)
-    {
-        curr_state = gpio_get_level(GPIO_INPUT_IO_9);
-        if (curr_state == 0 && prev_state == 1)
-        {
-            current_page = (current_page % num_pages) + 1;
-            ESP_LOGI(TAG, "Button pressed - Switching to page %d", current_page);
-            if (ui_event_queue != NULL) {
-                ui_message_t msg;
-                msg.type = UI_EVENT_SWITCH_SCREEN;
-                msg.data.value = current_page;
-                if (xQueueSend(ui_event_queue, &msg, pdMS_TO_TICKS(10)) != pdPASS) {
-                    ESP_LOGE(TAG, "Failed to send UI event to queue");
-                }
-            } else {
-                ESP_LOGW(TAG, "UI event queue is NULL, skipping UI event send");
-            }
-        }
-        prev_state = curr_state;
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
+    xSemaphoreTake(s_data_mutex, portMAX_DELAY);
+    strlcpy(s_net_error, message ? message : "Error de red", sizeof(s_net_error));
+    xSemaphoreGive(s_data_mutex);
+    post_event(UI_EVENT_NET_ERROR, 0);
 }
 
-// ------ recuperar los elementos del group perdidos al cambiar de screen--
-void action_initialize_task_focus(lv_event_t *e) {
-    for (int i = 0; i < task_count; i++) { 
-        ESP_LOGI("PAGE", "Asignado elementos al grupo tasks");
-        lv_group_add_obj(groups.tasks, task_widgets[i].container);
-    }
-}
+/* ---------------- Sincronización ---------------- */
 
+typedef struct {
+    char id[TASK_ID_LEN];
+    uint32_t rev;
+    bool ok;
+    bool permanent;            // rechazo definitivo (tarea inexistente, datos inválidos)
+} sync_ack_t;
 
-void adc_task(void *arg)
+static QueueHandle_t s_ack_queue;
+
+/* {"t":"ack","id":"…","rev":3,"ok":true} o {..., "ok":false,"err":"not_found"} */
+static void handle_ack(const char *text, size_t len)
 {
-    adc_oneshot_unit_init_cfg_t init_config = {
-        .unit_id = ADC_UNIT_1,
-    };
-    ESP_ERROR_CHECK(adc_oneshot_new_unit(&init_config, &adc_handle));
-    adc_oneshot_chan_cfg_t config = {
-        .bitwidth = ADC_BITWIDTH_DEFAULT, // Ancho de bits por defecto (12 bits)
-        .atten = ADC_ATTEN_DB_12,         // Atenuación de 11dB para un rango de voltaje de 0-3.9V
-    };
-    ESP_ERROR_CHECK(adc_oneshot_config_channel(adc_handle, ADC_CHANNEL_0, &config));
-    int adc_scroll_value = 0;
-
-    while (1) {
-        if (current_page == SCREEN_ID_TASKS) {
-            int raw = 0;
-            ESP_ERROR_CHECK(adc_oneshot_read(adc_handle, ADC_CHANNEL_0, &raw));
-            adc_scroll_value = (int)(map_range(raw, 0, 3200, 0, MAX_TASKS) + 0.5f);
-            adc_scroll_value = (adc_scroll_value > task_count-1) ? task_count-1 : (adc_scroll_value < 0 ? 0 : adc_scroll_value);
-            if (xSemaphoreTake(ui_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-                if (adc_scroll_value != selected_task) {
-                    selected_task = adc_scroll_value;
-                    ESP_LOGI(TAG, "ADC Scroll Value: %d, Selected Task: %d", adc_scroll_value, selected_task);
-                    lv_group_focus_obj(task_widgets[selected_task].container);
-                }
-                xSemaphoreGive(ui_mutex);
-            }
-        }
-        vTaskDelay(pdMS_TO_TICKS(100) );
-    }
-}
-
-void tick_screen_sw(int screen_index){
-    switch (screen_index)
-    {
-        case SCREEN_ID_DASHBOARD:
-            tick_screen_dashboard();
-            break;
-        case SCREEN_ID_TASKS:
-            tick_screen_tasks();
-            break;
-        case SCREEN_ID_POMO_UI:
-            tick_screen_pomo_ui();
-            break;
-    }
-}
-
-// ----- Actualiza el texto y el color del label de estado de la conexión ------------------
-void update_connection_status_ui(const char* status, bool is_error) {
-    if (status_label != NULL) {
-        lv_label_set_text(status_label, status);
-        if (is_error) {
-            lv_obj_set_style_text_color(status_label, lv_color_hex(0xFF6B6B), 0);
-            ESP_LOGI(TAG, "Errrror");
-        } else {
-            lv_obj_set_style_text_color(status_label, lv_color_hex(0x4ECDC4), 0);
-        }
-    }
-}
-
-void on_tasks_updated_cb(void *user_data) {
-    const ws_response_t *response = (const ws_response_t *)user_data;
-    if (response == NULL) {
-        ESP_LOGE(TAG, "Response is NULL");
+    if (!s_ack_queue) return;                  // sin token no se envían cambios
+    cJSON *root = cJSON_ParseWithLength(text, len);
+    const cJSON *t = cJSON_GetObjectItemCaseSensitive(root, "t");
+    if (!cJSON_IsString(t) || strcmp(t->valuestring, "ack") != 0) {
+        cJSON_Delete(root);
         return;
     }
-    if (xSemaphoreTake(ui_mutex, portMAX_DELAY) == pdTRUE) {
-        if (response->success) {
-            for (int i = 0; i < response->task_count; i++) {
-                upsert_task_ui_item(&response->tasks[i]);
-                ESP_LOGI(TAG, "Updated UI task: %d", task_count);
-            }
-            ESP_LOGI(TAG, "Updated UI with %d tasks", task_count);
-            } else {
-                ESP_LOGE(TAG, "API response failed: %s", response->error_message);
-            }
-        xSemaphoreGive(ui_mutex);
-    }
+    sync_ack_t ack = { 0 };
+    const cJSON *id = cJSON_GetObjectItemCaseSensitive(root, "id");
+    const cJSON *rev = cJSON_GetObjectItemCaseSensitive(root, "rev");
+    const cJSON *err = cJSON_GetObjectItemCaseSensitive(root, "err");
+    if (cJSON_IsString(id)) strlcpy(ack.id, id->valuestring, sizeof(ack.id));
+    if (cJSON_IsNumber(rev)) ack.rev = (uint32_t)rev->valuedouble;
+    ack.ok = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "ok"));
+    ack.permanent = cJSON_IsString(err) && (strcmp(err->valuestring, "not_found") == 0 ||
+                                            strcmp(err->valuestring, "invalid") == 0);
+    if (!ack.ok) ESP_LOGW(TAG, "El servidor rechazó el cambio de %s: %s", ack.id,
+                          cJSON_IsString(err) ? err->valuestring : "?");
+    cJSON_Delete(root);
+    xQueueSend(s_ack_queue, &ack, 0);
 }
 
-//------Callback que se ejecuta cuando el cliente WS recibe una respuesta con tareas---------------
-void on_tasks_updated(const ws_response_t *response) {
-    set_var_spinner_api(true);
-    set_var_tasks_hidden(false);
-    lv_async_call(on_tasks_updated_cb, (void *)response);    
-}
-
-//---------Callback que se ejecuta cuando el cliente API notifica un cambio de estado---------
-void on_status_changed(const char *status, bool is_error) {
-    ESP_LOGI(TAG, "Status changed: %s (error: %s)", status, is_error ? "yes" : "no");
-    update_connection_status_ui(status, is_error);
-}
-
-void on_error_hidden_changed(const char *message, bool is_error) {
-    ESP_LOGI(TAG, "Error hidden changed: %s, is_error: %s", message, is_error ? "yes" : "no");
-    set_var_error_hidden(false);
-    set_var_spinner_api(true);
-    set_var_tasks_hidden(true);
-    set_var_error_msg(message);
-}
-
-void websocket_task(void *pvParameters) {
-    ws_client_config_t *config = (ws_client_config_t *)pvParameters; 
-    ESP_LOGI(TAG, "WebSocket task started on core %d", xPortGetCoreID());
-    websocket_app_start(config); 
-    ESP_LOGI(TAG, "WebSocket task finished");
-    vTaskDelete(NULL);
-}
-
-void update_pomo_points_ui() {
-    lv_obj_t *obj_points[4] = {objects.p_1, objects.p_2, objects.p_3, objects.p_4};
-    uint8_t cycle_count = pomodoro_get_cycle_count();
-    for (int i = 0; i < 4; i++) {
-        if (i < cycle_count) {
-            lv_obj_set_style_bg_opa(obj_points[i], 255, LV_PART_MAIN | LV_STATE_DEFAULT);
-        } else {
-            lv_obj_set_style_bg_opa(obj_points[i], 120, LV_PART_MAIN | LV_STATE_DEFAULT);
-        }
-    }
-}
-
-void handle_interval_end_ui(pomodoro_state_t next_state) {
-    remove_style_pomo_focus(objects.pomo_ui);
-    remove_style_pomo_pause_st(objects.pomo_ui);
-    remove_style_pomo_pause_lg(objects.pomo_ui);
-    pomodoro_state_t current_state = next_state;
-    uint8_t cycle_count = pomodoro_get_cycle_count();
-    switch (current_state) {
-        case P_STATE_FOCUS:
-            lv_obj_clear_flag(objects.pomo_points_container, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(objects.pomo_pause, LV_OBJ_FLAG_HIDDEN);
-            add_style_pomo_focus(objects.pomo_ui);
-            ESP_LOGI(TAG, "Ciclo de enfoque completado: %d", cycle_count);
-            update_pomo_points_ui();
-            break;
-        case P_STATE_SHORT_BREAK:
-            add_style_pomo_pause_st(objects.pomo_ui);
-            lv_obj_add_flag(objects.pomo_points_container, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_clear_flag(objects.pomo_pause, LV_OBJ_FLAG_HIDDEN);
-            break;
-        case P_STATE_LONG_BREAK:
-            add_style_pomo_pause_lg(objects.pomo_ui);
-            lv_obj_add_flag(objects.pomo_points_container, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_clear_flag(objects.pomo_pause, LV_OBJ_FLAG_HIDDEN);
-            break;
-        default:
-            break;
-    }
-}
-
-void custom_ui(){
-    lv_obj_set_style_arc_color(objects.w_arc_pomo__arc, lv_color_hex(0xffe32929), LV_PART_INDICATOR | LV_STATE_DEFAULT);
-    lv_label_set_text(objects.wifi_connection, wifi_icons[WIFI_CONNECTED]);
-    lv_label_set_text(objects.w_arc_tasks__icon_label, "\ue2e6");
-}
-
-void lvgl_task(void *arg) {
-    static const char *TAG = "LVGL_TASK";
-    LCD_Init();
-    BK_Light(10);
-    LVGL_Init();
-    ui_init();
-    change_color_theme(THEME_ID_DARK_THEME);
-    custom_ui();
-
-    ui_message_t received_msg;
-    const TickType_t UI_TICK_FREQ = pdMS_TO_TICKS(50); // 50ms (20 FPS)
+static void sync_task(void *arg)
+{
+    char msg[200];
+    char inflight_id[TASK_ID_LEN] = "";
+    uint32_t inflight_rev = 0;
+    TickType_t sent_at = 0, retry_at = 0;
 
     while (1) {
-        if (xQueueReceive(ui_event_queue, &received_msg, UI_TICK_FREQ) == pdTRUE) {       
-            switch (received_msg.type) {
-                case UI_EVENT_INTERVAL_END:
-                    handle_interval_end_ui(received_msg.data.pomo_state);
-                    break;
-                case UI_EVENT_START_BUTTON_CLICKED:
-                    ESP_LOGI(TAG, "Start button clicked event received");
-                    break;
-                case UI_EVENT_SWITCH_SCREEN:
-                    ESP_LOGI(TAG, "Switch screen event received: %d", received_msg.data.value);
-                    switch_screen(received_msg.data.value);
-                    break;
-                case UI_EVENT_DASHBOARD_DATA_READY:
-                    ESP_LOGI(TAG, "Dashboard data ready event received");
-                    api_response_t const* cached_response = api_client_get_cached_response();
-                    update_dashboard_ui(cached_response);
-                    break;
+        sync_ack_t ack;
+        if (xQueueReceive(s_ack_queue, &ack, pdMS_TO_TICKS(1000)) == pdTRUE) {
+            if (inflight_id[0] && strcmp(ack.id, inflight_id) == 0 && ack.rev == inflight_rev) {
+                task_store_outbox_ack(ack.id, ack.rev, ack.ok || ack.permanent);
+                if (!ack.ok && !ack.permanent) retry_at = xTaskGetTickCount() + pdMS_TO_TICKS(SYNC_RETRY_MS);
+                inflight_id[0] = '\0';
             }
+            continue;                          // puede haber más respuestas en cola
         }
-        lv_timer_handler();
-        tick_screen_sw(current_page);
+
+        TickType_t now = xTaskGetTickCount();
+        if (!websocket_is_connected()) {
+            inflight_id[0] = '\0';             // se reenviará al reconectar
+            continue;
+        }
+        if (inflight_id[0] && now - sent_at < pdMS_TO_TICKS(SYNC_ACK_TIMEOUT_MS)) continue;
+        if ((int32_t)(retry_at - now) > 0) continue;
+
+        uint32_t rev;
+        char id[TASK_ID_LEN];
+        if (!task_store_outbox_next(msg, sizeof(msg), id, &rev)) continue;
+        if (websocket_send_text(msg, strlen(msg), 2000) == ESP_OK) {
+            ESP_LOGI(TAG, "Sincronizando: %s", msg);
+            strlcpy(inflight_id, id, sizeof(inflight_id));
+            inflight_rev = rev;
+            sent_at = now;
+        }
     }
 }
 
-void wifi_event_handler(uint32_t event_id) {
-    ESP_LOGI(TAG, "WiFi event received: %d", (int) event_id);
+/* ---------------- Callbacks (otras tareas) ---------------- */
+
+static void on_store_changed(task_source_t source)
+{
+    post_event(UI_EVENT_TASKS_UPDATED, source);
+}
+
+static void on_ws_message(const char *text, size_t len)
+{
+    while (len && (*text == ' ' || *text == '\n' || *text == '\r' || *text == '\t')) {
+        text++;
+        len--;
+    }
+    if (len && *text == '{') {                 // respuesta a un cambio enviado
+        handle_ack(text, len);
+        return;
+    }
+    if (task_store_set_from_json(text, len) == ESP_ERR_INVALID_RESPONSE) {
+        post_net_error("Respuesta inválida del servidor");
+    }
+}
+
+static void on_ws_error(const char *message, bool is_error)
+{
+    ESP_LOGW(TAG, "WebSocket: %s", message ? message : "?");
+    post_net_error(message);
+}
+
+static void wifi_event_handler(uint32_t event_id)
+{
     switch (event_id) {
-        case WIFI_EVENT_STA_START:
-            wifi_connecting = true;
-            if (blink_timer == NULL) {
-                blink_timer = lv_timer_create(animate_wifi_connecting_icon, 500, NULL);
-            }
-            break;
-        case WIFI_EVENT_STA_DISCONNECTED:
-            wifi_connecting = false;
-            lv_label_set_text(objects.wifi_connection, wifi_icons[WIFI_DISCONNECTED]);
-            break;
-        case WIFI_EVENT_STA_CONNECTED:
-            wifi_connecting = false;
-            if (blink_timer != NULL) {
-                lv_timer_del(blink_timer);
-                blink_timer = NULL;
-            }
-            lv_label_set_text(objects.wifi_connection, wifi_icons[WIFI_CONNECTED]);
-            break;
-        default:
-            ESP_LOGW(TAG, "Unhandled WiFi event");
-            break;
+    case WIFI_EVENT_STA_START:        post_event(UI_EVENT_WIFI, GUI_WIFI_CONNECTING);   break;
+    case WIFI_EVENT_STA_CONNECTED:    post_event(UI_EVENT_WIFI, GUI_WIFI_CONNECTED);    break;
+    case WIFI_EVENT_STA_DISCONNECTED: post_event(UI_EVENT_WIFI, GUI_WIFI_DISCONNECTED); break;
+    default: break;
     }
 }
 
-// -------------------- Función principal --------------------
-void app_main(void) {
+/* ---------------- Tarea de UI ---------------- */
 
-    ui_event_queue = xQueueCreate(10, sizeof(ui_message_t));
-    xTaskCreate(lvgl_task, "LVGL_UI", 4096, NULL, 4, NULL);
+static void handle_ui_message(const ui_message_t *msg)
+{
+    switch (msg->type) {
+    case UI_EVENT_WIFI:
+        gui_set_wifi((gui_wifi_t)msg->data.value);
+        break;
+    case UI_EVENT_TASKS_UPDATED:
+        gui_tasks_changed((task_source_t)msg->data.value);
+        break;
+    case UI_EVENT_NET_ERROR: {
+        char text[sizeof(s_net_error)];
+        xSemaphoreTake(s_data_mutex, portMAX_DELAY);
+        strlcpy(text, s_net_error, sizeof(text));
+        xSemaphoreGive(s_data_mutex);
+        gui_show_banner(TH_ICON_ALERT, TH_COLOR_ORANGE, text);
+        break;
+    }
+    case UI_EVENT_WEATHER:
+        gui_weather_changed();
+        break;
+    case UI_EVENT_INTERVAL_END:
+        gui_pomodoro_interval_end(msg->data.pomo_state);
+        break;
+    }
+}
 
-    xTaskCreate(check_button, "check_button", 2048, NULL, 2, NULL);
+static void lvgl_task(void *arg)
+{
+    LCD_Init();
+    lv_display_t *disp = LVGL_Init();
+    gui_init(disp);
+    lv_timer_handler();       // primer frame antes de encender la luz
+    gui_start();
 
-    int multiplier = 60;
-    const pomodoro_config_t my_config = {
-        .focus_duration_sec = 25*multiplier,         // 25 minutos
-        .short_break_sec = 5*multiplier,             // 5 minutos
-        .long_break_sec = 15*multiplier,             // 15 minutos
-        .cycles_before_long_break = 4          // Pausa larga después de 4 enfoques
+    ui_message_t msg;
+    uint32_t wait_ms = 5;
+    while (1) {
+        while (xQueueReceive(ui_event_queue, &msg, pdMS_TO_TICKS(wait_ms)) == pdTRUE) {
+            handle_ui_message(&msg);
+            wait_ms = 0;      // vaciar la cola sin esperar
+        }
+        wait_ms = lv_timer_handler();
+        if (wait_ms > 30) wait_ms = 30;
+        if (wait_ms < 1) wait_ms = 1;
+    }
+}
+
+/* ---------------- Red ---------------- */
+
+static void websocket_task(void *arg)
+{
+    const ws_client_config_t *config = arg;
+    while (1) {
+        websocket_app_start(config);   // vuelve si el servidor cierra o no llega nada en 120 s
+        ESP_LOGI(TAG, "Reconectando WebSocket en %d s", WS_RETRY_DELAY_MS / 1000);
+        vTaskDelay(pdMS_TO_TICKS(WS_RETRY_DELAY_MS));
+    }
+}
+
+static void start_time_sync(void)
+{
+    esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+    ESP_ERROR_CHECK(esp_netif_sntp_init(&config));
+}
+
+static void init_nvs(void)
+{
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_LOGW(TAG, "NVS sin espacio o de otra versión: se borra");
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        err = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(err);
+}
+
+void app_main(void)
+{
+    ui_event_queue = xQueueCreate(16, sizeof(ui_message_t));
+    s_data_mutex = xSemaphoreCreateMutex();
+
+    // Zona horaria antes que nada: el store convierte fechas a hora local
+    setenv("TZ", CONFIG_FOCUS_TIMEZONE, 1);
+    tzset();
+
+    // El store carga la caché antes que la UI: su evento queda en la cola para gui_init
+    init_nvs();
+    task_store_init(on_store_changed);
+    settings_init();
+
+    xTaskCreatePinnedToCore(lvgl_task, "lvgl", 8192, NULL, 4, NULL, 1);
+
+    const settings_t *cfg = settings_get();
+    const pomodoro_config_t pomo_config = {
+        .focus_duration_sec = cfg->focus_min * 60,
+        .short_break_sec = cfg->short_break_min * 60,
+        .long_break_sec = cfg->long_break_min * 60,
+        .cycles_before_long_break = 4,
     };
+    pomodoro_init(&pomo_config, ui_event_queue);
 
-    pomodoro_init(&my_config, ui_event_queue);
-
-    ui_mutex = xSemaphoreCreateMutex();
-    if (ui_mutex == NULL) {
-        ESP_LOGE(TAG, "Failed to create ui_mutex");
+    if (strlen(CONFIG_FOCUS_WIFI_SSID) == 0) {
+        ESP_LOGE(TAG, "Sin WiFi configurado: crea pomodoro-firmware/secrets.sdkconfig (ver secrets.sdkconfig.example)");
+        post_event(UI_EVENT_WIFI, GUI_WIFI_DISCONNECTED);
         return;
     }
-
-    const char *ssid = "HERRERA";
-    const char *pass = "$krdenas-05";
-    if (wifi_connect_sta(ssid, pass, wifi_event_handler) != ESP_OK) {
-        ESP_LOGE(TAG, "WiFi connection failed");
+    if (wifi_connect_sta(CONFIG_FOCUS_WIFI_SSID, CONFIG_FOCUS_WIFI_PASSWORD, wifi_event_handler) != ESP_OK) {
+        ESP_LOGE(TAG, "No se pudo conectar al WiFi");
         return;
     }
+    start_time_sync();
+    weather_start(CONFIG_FOCUS_WEATHER_LAT, CONFIG_FOCUS_WEATHER_LON);
 
     static ws_client_config_t ws_config = {
-        .timeout_sec = NO_DATA_TIMEOUT_SEC,
-        .tasks_callback = on_tasks_updated,
-        .ws_error_callback = on_error_hidden_changed
+        .timeout_sec = WS_NO_DATA_TIMEOUT_S,
+        .message_callback = on_ws_message,
+        .ws_error_callback = on_ws_error,
     };
-    strcpy(ws_config.base_url, WS_BASE_URL);
-    strcpy(ws_config.endpoint, WS_ENDPOINT);
+    // "host" → wss://host; también acepta "ws://host:puerto" para probar con un servidor local
+    const char *host = CONFIG_FOCUS_SERVER_HOST;
+    bool has_scheme = strncmp(host, "ws://", 5) == 0 || strncmp(host, "wss://", 6) == 0;
+    snprintf(ws_config.base_url, sizeof(ws_config.base_url), "%s%s", has_scheme ? "" : "wss://", host);
+    snprintf(ws_config.endpoint, sizeof(ws_config.endpoint), "%s", WS_ENDPOINT);
+    strlcpy(ws_config.auth_token, CONFIG_FOCUS_API_TOKEN, sizeof(ws_config.auth_token));
+    xTaskCreate(websocket_task, "websocket", 4096, &ws_config, 5, NULL);
 
-    BaseType_t result = xTaskCreate(websocket_task, "WebSocket_Task", 4096, &ws_config, 5, NULL);
-    if (result != pdPASS) {
-        ESP_LOGE(TAG, "Failed to create WebSocket task");
-        return;
+    if (strlen(CONFIG_FOCUS_API_TOKEN) > 0) {
+        s_ack_queue = xQueueCreate(4, sizeof(sync_ack_t));
+        xTaskCreate(sync_task, "sync", 4096, NULL, 4, NULL);
+    } else {
+        ESP_LOGW(TAG, "Sin CONFIG_FOCUS_API_TOKEN: los cambios del dispositivo no se envían a Notion");
     }
-    ESP_LOGI(TAG, "WebSocket task created successfully");
 
-    static api_client_config_t api_config = {
-        .timeout_ms = 10000,
-        .tasks_callback = on_tasks_updated,
-        .status_callback = on_status_changed,
-    };
-    strcpy(api_config.base_url, API_BASE_URL);
-    strcpy(api_config.endpoint, API_ENDPOINT);
-    
-    esp_err_t err = api_client_init(&api_config);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to initialize API client: %s", esp_err_to_name(err));
-        update_connection_status_ui("Error init", true);
-        return;
-    }
-    lv_mem_monitor_t mem_mon;
-    lv_mem_monitor(&mem_mon);
-    ESP_LOGI(TAG, "MEMORY USAGE: Total: %lu, Free: %lu",
-             (unsigned long)mem_mon.total_size,
-             (unsigned long)mem_mon.free_size);
-
-    ESP_LOGI(TAG, "Free heap: %lu bytes", esp_get_free_heap_size());
-
-    xTaskCreate(adc_task, "adc_task", 4096, NULL, 3, NULL);
-    ESP_LOGI(TAG, "Application started successfully");
+    ESP_LOGI(TAG, "Heap libre: interna %u B, PSRAM %u B",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 }

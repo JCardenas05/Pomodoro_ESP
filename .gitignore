@@ -40,6 +40,10 @@ __pycache__/
 # Configuración local de ESP-IDF
 sdkconfig
 sdkconfig.old
+# sdkconfig generados; los defaults sí se versionan
+sdkconfig.*
+!sdkconfig.defaults
+!sdkconfig.defaults.*
 
 # VSCode config (opcional)
 .vscode/
@@ -58,3 +62,7 @@ client.py
 *.ipynb_checkpoints/
 *.ipynb
 
+
+# Credenciales locales del firmware
+secrets.sdkconfig
+pomodoro-firmware/tools/fonts/.cache/
