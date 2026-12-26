@@ -2,7 +2,7 @@
   "info": {
     "_postman_id": "b8d4b8b4-977c-4bc0-978e-4f2b55850024",
     "name": "Pomodoro ESP API",
-    "description": "Pruebas del backend FastAPI (server-api) que conecta el dispositivo Pomodoro con Notion.\n\nElige el entorno **Pomodoro - Local** o **Pomodoro - Producción** (variable `baseUrl`).\n\nEl WebSocket `/ws` no se puede guardar en una colección v2.1: créalo en Postman con *New → WebSocket* usando `wss://api.j-cardenas.com/ws` (o `ws://localhost:8000/ws`). Al conectar, el servidor envía la lista de tareas.\n\n⚠️ `GET /tasks` y `POST /notion-webhook` reenvían las tareas a los dispositivos conectados.\n\nEscrituras (`PATCH /tasks/{id}`): el entorno necesita `deviceToken` (no se guarda en git; ponlo en el valor *current* del entorno) y la colección `taskId`. Por WebSocket, conecta con la cabecera `Authorization: Bearer <token>` y envía `{\"t\":\"upd\",\"id\":\"…\",\"rev\":1,\"done\":true}`: responde un `ack`.",
+    "description": "Pruebas del backend FastAPI (server-api) que conecta el dispositivo Pomodoro con Notion.\n\nElige el entorno **Pomodoro - Local** o **Pomodoro - Producción** (variable `baseUrl`).\n\nEl WebSocket `/ws` no se puede guardar en una colección v2.1: créalo en Postman con *New → WebSocket* usando `wss://api.jcardenash.dev/ws` (o `ws://localhost:8000/ws`). Al conectar, el servidor envía la lista de tareas.\n\n⚠️ `GET /tasks` y `POST /notion-webhook` reenvían las tareas a los dispositivos conectados.\n\nEscrituras (`PATCH /tasks/{id}`): el entorno necesita `deviceToken` (no se guarda en git; ponlo en el valor *current* del entorno) y la colección `taskId`. Por WebSocket, conecta con la cabecera `Authorization: Bearer <token>` y envía `{\"t\":\"upd\",\"id\":\"…\",\"rev\":1,\"done\":true}`: responde un `ack`.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "item": [
@@ -474,7 +474,7 @@
   "variable": [
     {
       "key": "baseUrl",
-      "value": "https://api.j-cardenas.com",
+      "value": "https://api.jcardenash.dev",
       "type": "string"
     },
     {

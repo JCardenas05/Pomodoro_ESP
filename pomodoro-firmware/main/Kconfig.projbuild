@@ -12,7 +12,7 @@ menu "Focus device"
 
     config FOCUS_SERVER_HOST
         string "Host del backend (sin https://)"
-        default "api.j-cardenas.com"
+        default "api.jcardenash.dev"
         help
             Se conecta a wss://<host>/ws. Para probar con un servidor local sin TLS se puede
             poner la URL completa, p. ej. "ws://192.168.1.10:8000".
